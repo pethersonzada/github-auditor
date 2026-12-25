@@ -1,0 +1,292 @@
+name: Auditoria de autoria GitHub
+
+on:
+  workflow_dispatch:
+
+  # Descomente para executar toda segunda-feira,
+  # às 06h no horário de Brasília.
+  # schedule:
+  #   - cron: '0 9 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auditoria-github
+  cancel-in-progress: false
+
+jobs:
+  auditoria:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Executar auditoria
+        env:
+          AUDITOR_TOKEN: ${{ secrets.AUDITOR_TOKEN }}
+          AUDITOR_OWNER: ${{ github.repository_owner }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import csv
+          import re
+          import time
+          import sys
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          from urllib.parse import quote, urlencode
+
+          TOKEN = os.environ.get("AUDITOR_TOKEN")
+          OWNER = os.environ["AUDITOR_OWNER"]
+          API = "https://api.github.com"
+
+          if not TOKEN:
+              sys.exit("Secret AUDITOR_TOKEN não configurado.")
+
+          def request(path, params=None):
+              url = API + path
+              if params:
+                  url += "?" + urlencode(params)
+
+              req = Request(url, headers={
+                  "Authorization": f"Bearer {TOKEN}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "github-auditor"
+              })
+
+              for attempt in range(5):
+                  try:
+                      with urlopen(req, timeout=60) as response:
+                          return json.load(response)
+                  except HTTPError as error:
+                      if error.code == 409:
+                          raise
+                      remaining = error.headers.get(
+                          "X-RateLimit-Remaining"
+                      )
+                      retry = error.headers.get("Retry-After")
+                      if error.code in (403, 429) and (
+                          remaining == "0" or retry
+                          or error.code == 429
+                      ):
+                          reset = int(error.headers.get(
+                              "X-RateLimit-Reset", "0"
+                          ))
+                          wait = int(retry or 0)
+                          wait = max(
+                              wait, reset - int(time.time()) + 2
+                          ) if remaining == "0" else wait
+                          wait = max(wait, 60)
+                          time.sleep(wait)
+                      elif error.code >= 500:
+                          time.sleep(2 ** attempt)
+                      else:
+                          raise
+
+              raise RuntimeError("Limite de tentativas atingido.")
+
+          def paginate(path, **params):
+              page = 1
+              while True:
+                  items = request(
+                      path, {
+                          **params,
+                          "per_page": 100,
+                          "page": page
+                      }
+                  )
+                  if not isinstance(items, list):
+                      raise RuntimeError("Resposta inesperada.")
+                  yield from items
+                  if len(items) < 100:
+                      break
+                  page += 1
+
+          def is_bot(account, identity):
+              account = account or {}
+              identity = identity or {}
+
+              if account.get("type", "").lower() == "bot":
+                  return True
+
+              values = [
+                  account.get("login", ""),
+                  identity.get("name", ""),
+                  identity.get("email", "")
+              ]
+
+              for value in values:
+                  value = value.lower().strip()
+
+                  if "[bot]" in value:
+                      return True
+
+                  if value in {
+                      "github actions",
+                      "github-actions",
+                      "dependabot",
+                      "renovate",
+                      "github-actions@github.com"
+                  }:
+                      return True
+
+                  if re.search(
+                      r"(?:^|[+@])(?:github-actions|dependabot|renovate)(?:@|$)",
+                      value
+                  ):
+                      return True
+
+              return False
+
+          total_repos = 0
+          total_branches = 0
+          total_commits = 0
+          total_bots = 0
+          affected_repos = 0
+          empty_repos = 0
+          errors = 0
+
+          try:
+              repos = list(paginate(
+                  "/user/repos",
+                  affiliation="owner",
+                  visibility="all"
+              ))
+          except Exception:
+              sys.exit("Falha ao listar repositórios. Verifique o token.")
+
+          repos = [
+              repo for repo in repos
+              if repo["owner"]["login"].lower() == OWNER.lower()
+          ]
+
+          if not repos:
+              sys.exit("Nenhum repositório acessível encontrado.")
+
+          for repo in repos:
+              total_repos += 1
+              name = repo["full_name"]
+              path = "/repos/" + quote(name, safe="/")
+              seen = set()
+              found = set()
+
+              try:
+                  branches = list(paginate(path + "/branches"))
+
+                  if not branches:
+                      empty_repos += 1
+                      continue
+
+                  for branch in branches:
+                      total_branches += 1
+
+                      for item in paginate(
+                          path + "/commits",
+                          sha=branch["commit"]["sha"]
+                      ):
+                          sha = item["sha"]
+
+                          if sha in seen:
+                              continue
+
+                          seen.add(sha)
+                          total_commits += 1
+
+                          commit = item.get("commit") or {}
+
+                          author_bot = is_bot(
+                              item.get("author"),
+                              commit.get("author")
+                          )
+
+                          committer_bot = is_bot(
+                              item.get("committer"),
+                              commit.get("committer")
+                          )
+
+                          if author_bot or committer_bot:
+                              found.add(sha)
+
+              except HTTPError as error:
+                  if error.code == 409 and not seen:
+                      empty_repos += 1
+                  else:
+                      errors += 1
+              except Exception:
+                  errors += 1
+
+              if found:
+                  affected_repos += 1
+                  total_bots += len(found)
+
+          results = {
+              "Repositorios auditados": total_repos,
+              "Repositorios vazios": empty_repos,
+              "Branches verificadas": total_branches,
+              "Commits analisados": total_commits,
+              "Commits de bots": total_bots,
+              "Repositorios com bots": affected_repos,
+              "Erros": errors
+          }
+
+          if errors:
+              status = "Auditoria incompleta"
+          elif total_bots:
+              status = "Commits de bots encontrados"
+          else:
+              status = "Nenhum commit de bot detectado"
+
+          os.makedirs("relatorios", exist_ok=True)
+
+          with open(
+              "relatorios/auditoria.csv",
+              "w",
+              newline="",
+              encoding="utf-8"
+          ) as file:
+              writer = csv.writer(file)
+              writer.writerow(["Indicador", "Quantidade"])
+              writer.writerows(results.items())
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as summary:
+              summary.write("# Auditoria de autoria GitHub\n\n")
+              summary.write(f"**Resultado:** {status}\n\n")
+              summary.write("| Indicador | Quantidade |\n")
+              summary.write("|---|---:|\n")
+
+              for key, value in results.items():
+                  summary.write(f"| {key} | {value} |\n")
+
+          print("=" * 50)
+          print("AUDITORIA DE AUTORIA GITHUB")
+          print("=" * 50)
+
+          for key, value in results.items():
+              print(f"{key}: {value}")
+
+          print(f"Resultado: {status}")
+
+          if errors:
+              sys.exit(2)
+
+          if total_bots:
+              sys.exit(1)
+
+          PY
+
+      - name: Disponibilizar relatório
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: auditoria-github
+          path: relatorios/
+          retention-days: 30
+          if-no-files-found: ignore
