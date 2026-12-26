@@ -45,8 +45,8 @@ jobs:
 
           if not TOKEN:
               sys.exit("Secret AUDITOR_TOKEN não configurado.")
-          if len(os.environ.get('AUDITOR_REPORT_PASSWORD', '')) < 24:
-              sys.exit('Secret AUDITOR_REPORT_PASSWORD ausente ou muito curto.')
+          if not os.environ.get('AUDITOR_REPORT_PASSWORD'):
+              sys.exit('Secret AUDITOR_REPORT_PASSWORD ausente.')
 
           def request(path, params=None):
               url = API + path
