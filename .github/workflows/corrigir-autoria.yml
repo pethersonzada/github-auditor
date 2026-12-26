@@ -1,0 +1,133 @@
+name: Corrigir autoria de commits
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: 'Repositorio completo: pethersonzada/nome'
+        required: true
+        type: string
+      branch:
+        description: 'Branch que contem o commit'
+        required: true
+        type: string
+      target_sha:
+        description: 'SHA completo (40 caracteres) do commit'
+        required: true
+        type: string
+      mode:
+        description: 'Simular primeiro; aplicar somente apos revisao'
+        type: choice
+        required: true
+        default: simular
+        options: [simular, aplicar]
+      expected_head:
+        description: 'HEAD retornado na simulacao; obrigatorio para aplicar'
+        type: string
+        required: false
+      confirmation:
+        description: 'Para aplicar: AUTORIZO REESCREVER HISTORICO'
+        type: string
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: correcao-${{ inputs.repository }}-${{ inputs.branch }}
+  cancel-in-progress: false
+jobs:
+  corrigir:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      AUDITOR_TOKEN: ${{ secrets.AUDITOR_TOKEN }}
+      AUDITOR_REPORT_PASSWORD: ${{ secrets.AUDITOR_REPORT_PASSWORD }}
+      REPO: ${{ inputs.repository }}
+      BRANCH: ${{ inputs.branch }}
+      TARGET: ${{ inputs.target_sha }}
+      MODE: ${{ inputs.mode }}
+      EXPECTED: ${{ inputs.expected_head }}
+      CONFIRMATION: ${{ inputs.confirmation }}
+      GIT_AUTHOR_NAME: pethersonzada
+      GIT_AUTHOR_EMAIL: pethersonzada@gmail.com
+      GIT_COMMITTER_NAME: pethersonzada
+      GIT_COMMITTER_EMAIL: pethersonzada@gmail.com
+    steps:
+      - name: Instalar ferramenta de reescrita
+        run: |
+          python3 -m pip install --user git-filter-repo==2.47.0
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Simular ou aplicar correcao
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, json, base64, subprocess, pathlib, sys
+          def fail(msg): sys.exit(msg)
+          def git(*args, check=True):
+              p = subprocess.run(['git', *args], text=True, capture_output=True)
+              if check and p.returncode: fail('Operacao Git falhou; verifique permissoes ou protecao da branch.')
+              return p
+          repo, branch, target = os.environ['REPO'].strip(), os.environ['BRANCH'].strip(), os.environ['TARGET'].strip().lower()
+          mode, expected = os.environ['MODE'], os.environ['EXPECTED'].strip().lower()
+          token, password = os.environ['AUDITOR_TOKEN'], os.environ['AUDITOR_REPORT_PASSWORD']
+          if not token or not password: fail('Secrets de token e senha sao obrigatorios.')
+          if not re.fullmatch(r'pethersonzada/[\w.-]+', repo, re.I): fail('Repositorio invalido.')
+          if not re.fullmatch(r'[0-9a-f]{40}', target): fail('SHA invalido.')
+          if not branch or branch.startswith('-') or branch.startswith('/') or branch.endswith('/') or '..' in branch or '@{' in branch or '\\' in branch or any(x.isspace() for x in branch): fail('Branch invalida.')
+          if mode not in ('simular', 'aplicar'): fail('Modo invalido.')
+          if mode == 'aplicar' and (not re.fullmatch(r'[0-9a-f]{40}', expected) or os.environ['CONFIRMATION'] != 'AUTORIZO REESCREVER HISTORICO'):
+              fail('Aplicacao requer HEAD da simulacao e confirmacao explicita.')
+          auth = base64.b64encode(('x-access-token:' + token).encode()).decode()
+          header = 'http.extraheader=AUTHORIZATION: basic ' + auth
+          url = 'https://github.com/' + repo + '.git'
+          def remote(*args): return git('-c', header, *args)
+          remote('clone', '--quiet', '--no-checkout', url, 'work')
+          os.chdir('work')
+          git('config', 'user.name', 'pethersonzada')
+          git('config', 'user.email', 'pethersonzada@gmail.com')
+          for kind in ('AUTHOR', 'COMMITTER'):
+              ident = git('var', 'GIT_' + kind + '_IDENT').stdout
+              if 'pethersonzada' not in ident or 'pethersonzada@gmail.com' not in ident: fail('Identidade Git nao corresponde ao proprietario.')
+          git('check-ref-format', '--branch', branch)
+          remote('fetch', '--quiet', 'origin', 'refs/heads/' + branch + ':refs/heads/auditor-target')
+          head = git('rev-parse', 'refs/heads/auditor-target').stdout.strip()
+          if git('merge-base', '--is-ancestor', target, head, check=False).returncode: fail('Commit nao pertence a branch.')
+          fields = git('show', '-s', '--format=%an%n%ae%n%cn%n%ce', target).stdout.splitlines()
+          if len(fields) != 4: fail('Identidade do commit invalida.')
+          if not any('[bot]' in s.lower() or any(b in s.lower() for b in ('github-actions', 'github actions', 'dependabot', 'renovate')) for s in fields):
+              fail('Commit sem identidade de bot reconhecida. Abortado.')
+          descendants = int(git('rev-list', '--count', target + '..' + head).stdout.strip())
+          report = dict(repository=repo, branch=branch, target_sha=target, expected_head=head,
+                        original_author=fields[:2], original_committer=fields[2:],
+                        descendants=descendants, new_identity='pethersonzada <pethersonzada@gmail.com>', mode=mode)
+          if mode == 'aplicar':
+              if expected != head: fail('Branch mudou desde a simulacao. Abortado.')
+              backup = 'refs/heads/auditor-backup/' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']
+              remote('push', '--quiet', 'origin', head + ':' + backup)
+              callback = ('if commit.original_id == b"' + target + '":\n'
+                          '    commit.author_name = b"pethersonzada"\n'
+                          '    commit.author_email = b"pethersonzada@gmail.com"\n'
+                          '    commit.committer_name = b"pethersonzada"\n'
+                          '    commit.committer_email = b"pethersonzada@gmail.com"')
+              git('filter-repo', '--force', '--refs', 'refs/heads/auditor-target', '--commit-callback', callback)
+              new_head = git('rev-parse', 'refs/heads/auditor-target').stdout.strip()
+              if new_head == head: fail('Reescrita nao alterou o HEAD. Backup preservado.')
+              git('remote', 'add', 'origin', url)
+              remote('push', '--quiet', '--force-with-lease=refs/heads/' + branch + ':' + head,
+                     'origin', new_head + ':refs/heads/' + branch)
+              report.update(new_head=new_head, backup_ref=backup)
+          pathlib.Path('../relatorios').mkdir(exist_ok=True)
+          subprocess.run(['openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-iter', '200000', '-salt',
+                          '-out', '../relatorios/correcao.json.enc', '-pass', 'env:AUDITOR_REPORT_PASSWORD'],
+                         input=json.dumps(report, ensure_ascii=False, indent=2).encode(), check=True)
+          print('Modo:', mode, '| Descendentes afetados:', descendants)
+          print('Relatorio detalhado criptografado. Nenhum identificador privado foi exibido.')
+          PY
+      - name: Publicar relatorio criptografado
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorio-correcao
+          path: relatorios/
+          retention-days: 30
+          if-no-files-found: ignore
