@@ -7,8 +7,9 @@ on:
         required: true
         type: string
       branch:
-        description: 'Branch a analisar (ex.: main)'
+        description: 'Branch especifica ou todas (use todas)'
         required: true
+        default: todas
         type: string
       mode:
         description: 'Simular antes de aplicar'
@@ -57,8 +58,19 @@ jobs:
         run: |
           python3 -m pip install --user git-filter-repo==2.47.0
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Simular e validar antes de publicar
-        run: python3 scripts/corrigir_autoria.py
+      - name: Verificar todas as branches ou corrigir uma branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$BRANCH" == "todas" ]]; then
+            if [[ "$MODE" != "simular" ]]; then
+              echo "O modo todas permite somente simulacao. Aplique por branch apos revisar." >&2
+              exit 1
+            fi
+            python3 scripts/verificar_branches.py
+          else
+            python3 scripts/corrigir_autoria.py
+          fi
       - name: Publicar relatorio criptografado
         if: always()
         uses: actions/upload-artifact@v4
