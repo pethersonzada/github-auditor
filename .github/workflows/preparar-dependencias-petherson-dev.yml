@@ -1,0 +1,42 @@
+name: Preparar atualizações de dependências do petherson-dev
+on:
+  push:
+    paths:
+      - .github/workflows/preparar-dependencias-petherson-dev.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gerar:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: desenvolvimento
+            packages: "@playwright/test@^1.66.0 @types/node@26.6.12 eslint-config-next@16.5.2"
+          - variant: react
+            packages: "react@19.3.1 @types/react@19.3.3"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: pethersonzada/petherson-dev
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: Gerar lockfile sem publicar commits
+        run: |
+          set -euo pipefail
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund ${{ matrix.packages }}
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run lint
+      - name: Publicar arquivos para revisão manual
+        uses: actions/upload-artifact@v6
+        with:
+          name: dependencias-${{ matrix.variant }}
+          path: |
+            package.json
+            package-lock.json
+          retention-days: 7
