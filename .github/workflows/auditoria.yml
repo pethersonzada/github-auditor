@@ -3,10 +3,8 @@ name: Auditoria de autoria GitHub
 on:
   workflow_dispatch:
 
-  # Descomente para executar toda segunda-feira,
-  # às 06h no horário de Brasília.
-  # schedule:
-  #   - cron: '0 9 * * 1'
+  schedule:
+    - cron: '0 9 * * 1'
 
 permissions:
   contents: read
@@ -19,11 +17,12 @@ jobs:
   auditoria:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
 
     steps:
       - name: Executar auditoria
         env:
+          AUDITOR_REPORT_PASSWORD: ${{ secrets.AUDITOR_REPORT_PASSWORD }}
           AUDITOR_TOKEN: ${{ secrets.AUDITOR_TOKEN }}
           AUDITOR_OWNER: ${{ github.repository_owner }}
         shell: bash
@@ -35,6 +34,7 @@ jobs:
           import re
           import time
           import sys
+          import subprocess
           from urllib.request import Request, urlopen
           from urllib.error import HTTPError
           from urllib.parse import quote, urlencode
@@ -45,6 +45,8 @@ jobs:
 
           if not TOKEN:
               sys.exit("Secret AUDITOR_TOKEN não configurado.")
+          if len(os.environ.get('AUDITOR_REPORT_PASSWORD', '')) < 24:
+              sys.exit('Secret AUDITOR_REPORT_PASSWORD ausente ou muito curto.')
 
           def request(path, params=None):
               url = API + path
@@ -149,6 +151,8 @@ jobs:
           affected_repos = 0
           empty_repos = 0
           errors = 0
+          findings = []
+          failures = []
 
           try:
               repos = list(paginate(
@@ -173,6 +177,7 @@ jobs:
               path = "/repos/" + quote(name, safe="/")
               seen = set()
               found = set()
+              records = {}
 
               try:
                   branches = list(paginate(path + "/branches"))
@@ -191,6 +196,8 @@ jobs:
                           sha = item["sha"]
 
                           if sha in seen:
+                              if sha in records:
+                                  records[sha]['branches'].append(branch['name'])
                               continue
 
                           seen.add(sha)
@@ -210,14 +217,30 @@ jobs:
 
                           if author_bot or committer_bot:
                               found.add(sha)
+                              record = {
+                                  'repository': name,
+                                  'private': bool(repo.get('private')),
+                                  'sha': sha,
+                                  'branches': [branch['name']],
+                                  'author': commit.get('author'),
+                                  'committer': commit.get('committer'),
+                                  'author_login': (item.get('author') or {}).get('login'),
+                                  'committer_login': (item.get('committer') or {}).get('login'),
+                                  'author_bot': author_bot,
+                                  'committer_bot': committer_bot,
+                              }
+                              records[sha] = record
+                              findings.append(record)
 
               except HTTPError as error:
                   if error.code == 409 and not seen:
                       empty_repos += 1
                   else:
                       errors += 1
-              except Exception:
+                      failures.append({'repository': name, 'kind': 'HTTPError', 'status': error.code})
+              except Exception as error:
                   errors += 1
+                  failures.append({'repository': name, 'kind': type(error).__name__})
 
               if found:
                   affected_repos += 1
@@ -241,6 +264,12 @@ jobs:
               status = "Nenhum commit de bot detectado"
 
           os.makedirs("relatorios", exist_ok=True)
+          payload = json.dumps({'summary': results, 'findings': findings, 'errors': failures}, ensure_ascii=False, indent=2).encode('utf-8')
+          subprocess.run([
+              'openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-iter', '200000',
+              '-salt', '-out', 'relatorios/detalhes.json.enc',
+              '-pass', 'env:AUDITOR_REPORT_PASSWORD'
+          ], input=payload, check=True)
 
           with open(
               "relatorios/auditoria.csv",
