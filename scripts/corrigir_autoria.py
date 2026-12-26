@@ -125,7 +125,7 @@ def main():
         "    commit.committer_name = b'" + NAME + "'\n"
         "    commit.committer_email = b'" + EMAIL + "'\n"
     )
-    git("filter-repo", "--force", "--refs", "refs/heads/auditor-target",
+    git("filter-repo", "--force", "--no-gc", "--refs", "refs/heads/auditor-target",
         "--commit-callback", callback)
     new_head = git("rev-parse", "refs/heads/auditor-target")
     mapping = {}
