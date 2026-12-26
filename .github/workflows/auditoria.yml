@@ -264,6 +264,18 @@ jobs:
               status = "Nenhum commit de bot detectado"
 
           os.makedirs("relatorios", exist_ok=True)
+
+          public_findings = [f for f in findings if not f["private"]]
+          with open("relatorios/commits-publicos.csv", "w", newline="", encoding="utf-8") as file:
+              writer = csv.writer(file)
+              writer.writerow(["Repositorio", "Branches", "SHA", "Autor", "Committer", "Link"])
+              for f in public_findings:
+                  writer.writerow([
+                      f["repository"], ", ".join(f["branches"]), f["sha"],
+                      (f["author"] or {}).get("name", ""),
+                      (f["committer"] or {}).get("name", ""),
+                      "https://github.com/" + f["repository"] + "/commit/" + f["sha"]
+                  ])
           payload = json.dumps({'summary': results, 'findings': findings, 'errors': failures}, ensure_ascii=False, indent=2).encode('utf-8')
           subprocess.run([
               'openssl', 'enc', '-aes-256-cbc', '-pbkdf2', '-iter', '200000',
@@ -293,6 +305,23 @@ jobs:
 
               for key, value in results.items():
                   summary.write(f"| {key} | {value} |\n")
+
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\\n## Commits suspeitos em repositórios públicos\\n\\n")
+              summary.write("| Repositório | Branches | SHA | Autor | Committer |\\n")
+              summary.write("|---|---|---|---|---|\\n")
+              for f in public_findings:
+                  clean = lambda v: str(v).replace("|", "/").replace("\\n", " ")
+                  name, sha = f["repository"], f["sha"]
+                  link = f"[{sha[:12]}](https://github.com/{name}/commit/{sha})"
+                  summary.write(
+                      f"| {clean(name)} | {clean(', '.join(f['branches']))} | {link} | "
+                      f"{clean((f['author'] or {}).get('name', ''))} | "
+                      f"{clean((f['committer'] or {}).get('name', ''))} |\\n"
+                  )
+              if len(public_findings) < len(findings):
+                  summary.write("\\nOcorrências privadas permanecem apenas no relatório criptografado.\\n")
 
           print("=" * 50)
           print("AUDITORIA DE AUTORIA GITHUB")
