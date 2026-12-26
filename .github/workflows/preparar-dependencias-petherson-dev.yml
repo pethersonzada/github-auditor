@@ -14,7 +14,7 @@ jobs:
       matrix:
         include:
           - variant: desenvolvimento
-            packages: "@playwright/test@^1.66.0 @types/node@26.6.12 eslint-config-next@16.5.2"
+            packages: "@playwright/test@1.66.0 @types/node@26.6.12 eslint-config-next@16.5.2"
           - variant: react
             packages: "react@19.3.1 @types/react@19.3.3"
     steps:
@@ -29,7 +29,7 @@ jobs:
       - name: Gerar lockfile sem publicar commits
         run: |
           set -euo pipefail
-          npm install --package-lock-only --ignore-scripts --no-audit --no-fund ${{ matrix.packages }}
+          npm install --save-exact --package-lock-only --ignore-scripts --no-audit --no-fund ${{ matrix.packages }}
           npm ci --ignore-scripts --no-audit --no-fund
           npm run lint
       - name: Publicar arquivos para revisão manual
