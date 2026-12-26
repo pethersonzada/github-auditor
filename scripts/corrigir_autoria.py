@@ -99,12 +99,12 @@ def main():
         if len(author) == 4 and (is_bot(author[0], author[1]) or is_bot(author[2], author[3])):
             targets.append(sha)
         if b"gpgsig " in raw_header or b"mergetag " in raw_header:
-            signed.append(sha)
+            signed.append({"sha": sha, "type": "gpgsig" if b"gpgsig " in raw_header else "mergetag", "bot_target": sha in targets})
     if not targets:
         abort("Nenhum commit de bot nessa branch. Nenhuma alteracao.")
     # Assinaturas embutidas nao sobrevivem a reescrita de SHAs.
     if signed:
-        abort("Branch contem commits assinados ou mergetags. Revisao manual necessaria.")
+        abort("Assinaturas impedem a reescrita: " + json.dumps(signed, ensure_ascii=False) + ". Revisao manual necessaria.")
 
     pulls = api("/repos/" + repo + "/pulls?state=open&per_page=100", token)
     open_prs = [p["number"] for p in pulls if p["head"]["ref"] == branch and
